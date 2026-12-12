@@ -3,16 +3,15 @@
 // byte-shared with the OpenCode harness).
 //
 // Kilo has no settings.json/hooks.json hook registry; its extension seam is
-// the PLUGIN API. This one plugin maps Kilo's hook surface onto the core hook
-// bodies, each run as a bun subprocess fed the ClaudeCodeHookInput JSON shape
-// the core hooks parse. The default export serves Kilo through both the
-// Kilo plugin interface and OpenCode 1 compatibility path.
+// the server PLUGIN API. This plugin maps Kilo's native hook signatures onto
+// the shared core hook bodies, each run as a bun subprocess fed the
+// ClaudeCodeHookInput JSON shape the core hooks parse.
 //
 // Known degradations vs Claude Code (documented in onboarding):
 //   - session-start's additionalContext has no injection channel; the hook
 //     still runs for its side effects (session->intent stamp, state checks).
 //   - There is no session-end moment; SESSION_ENDED is not emitted.
-//   - session.idle is advisory (injection nudge), not a blocking gate.
+//   - session.idle is advisory; Kilo exposes it as an event, not a prompt gate.
 //   - tool.execute.before carries no active-agent field; reviewer identity is
 //     correlated from chat.message.agent by session.
 
