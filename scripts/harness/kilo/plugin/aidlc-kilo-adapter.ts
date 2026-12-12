@@ -16,6 +16,7 @@
 //   - tool.execute.before carries no active-agent field; reviewer identity is
 //     correlated from chat.message.agent by session.
 
+import type { Plugin } from "@kilocode/plugin";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
@@ -342,8 +343,7 @@ async function handleToolExecuteAfter(input: KiloPluginInput): Promise<void> {
   }
 }
 
-async function handleChatMessage(input: { sessionID: string; parts?: ChatPart[]; text?: string }): Promise<void> {
-  const cwd = process.cwd();
+async function handleChatMessage(input: { sessionID: string; parts?: ChatPart[]; text?: string }, cwd = process.cwd()): Promise<void> {
   const aidlcCommand = getAidlcCommand(cwd);
   const platform = getPlatform();
 
@@ -360,8 +360,7 @@ async function handleChatMessage(input: { sessionID: string; parts?: ChatPart[];
   }, cwd, aidlcCommand, platform);
 }
 
-async function handleSessionIdle(input: { sessionID: string }): Promise<{ injectPrompt?: string }> {
-  const cwd = process.cwd();
+async function handleSessionIdle(input: { sessionID: string }, cwd = process.cwd()): Promise<void> {
   const aidlcCommand = getAidlcCommand(cwd);
   const platform = getPlatform();
 
@@ -371,18 +370,12 @@ async function handleSessionIdle(input: { sessionID: string }): Promise<{ inject
   }, cwd, aidlcCommand, platform);
 
   const parsed = safeJsonParse(result.stdout);
-  if (parsed?.decision === "block") {
-    return { injectPrompt: parsed.reason ?? "Continuing workflow..." };
-  }
-  if (parsed?.decision === "continue" && parsed.nextPrompt) {
-    return { injectPrompt: parsed.nextPrompt };
-  }
-
-  return {};
+  // Kilo exposes session.idle as an event, not a prompt-injection hook.
+  // The core hook still runs for its side effects; its prompt directive cannot
+  // be injected at this lifecycle point and is intentionally not fabricated.
 }
 
-async function handleSessionCompacting(input: { sessionID: string }): Promise<void> {
-  const cwd = process.cwd();
+async function handleSessionCompacting(input: { sessionID: string }, cwd = process.cwd()): Promise<void> {
   const aidlcCommand = getAidlcCommand(cwd);
   const platform = getPlatform();
 
@@ -411,24 +404,77 @@ function safeJsonParse(text: string): Record<string, unknown> | null {
   }
 }
 
-export type KiloAdapterHooks = {
-  "tool.execute.before": (input: KiloPluginInput) => Promise<{ args?: Record<string, unknown>; block?: boolean; reason?: string; toast?: EngineErrorToast }>;
-  "tool.execute.after": (input: KiloPluginInput) => Promise<void>;
-  "chat.message": (input: { sessionID: string; parts?: ChatPart[]; text?: string }) => Promise<void>;
-  "session.idle": (input: { sessionID: string }) => Promise<{ injectPrompt?: string }>;
-  "experimental.session.compacting": (input: { sessionID: string }) => Promise<void>;
+/**
+ * Kilo's server-plugin contract is a module descriptor whose `server`
+ * function returns Hooks. Hook inputs/outputs are distinct mutable objects;
+ * tool arguments are changed through output.args and a blocking pre-tool
+ * decision is expressed by throwing.
+ */
+const server: Plugin = async ({ directory }) => {
+  const cwd = directory;
+  console.info(`[AI-DLC] Kilo plugin loaded for ${cwd}`);
+
+  return {
+    "tool.execute.before": async (input, output) => {
+      const result = await handleToolExecuteBefore({
+        tool: input.tool,
+        sessionID: input.sessionID,
+        callID: input.callID,
+        args: output.args ?? {},
+        cwd,
+      });
+
+      if (result.block) {
+        throw new Error(result.reason ?? "AI-DLC blocked this tool operation");
+      }
+
+      if (result.args) {
+        output.args = result.args;
+      } else {
+        const { block: _block, reason: _reason, toast: _toast, ...rewrittenArgs } = result;
+        if (Object.keys(rewrittenArgs).length > 0) {
+          output.args = rewrittenArgs;
+        }
+      }
+    },
+
+    "tool.execute.after": async (input, output) => {
+      await handleToolExecuteAfter({
+        tool: input.tool,
+        sessionID: input.sessionID,
+        callID: input.callID,
+        args: input.args ?? {},
+        output: {
+          title: output.title,
+          output: output.output,
+          metadata: output.metadata,
+        },
+        cwd,
+      });
+    },
+
+    "chat.message": async (input, output) => {
+      await handleChatMessage({
+        sessionID: input.sessionID,
+        parts: output.parts as ChatPart[],
+      }, cwd);
+    },
+
+    event: async ({ event }) => {
+      if (event.type === "session.idle") {
+        await handleSessionIdle({
+          sessionID: event.properties.sessionID,
+        }, cwd);
+      }
+    },
+
+    "experimental.session.compacting": async (input, _output) => {
+      await handleSessionCompacting({ sessionID: input.sessionID }, cwd);
+    },
+  };
 };
 
-function createAdapter(): KiloAdapterHooks {
-  return {
-    "tool.execute.before": handleToolExecuteBefore,
-    "tool.execute.after": handleToolExecuteAfter,
-    "chat.message": handleChatMessage,
-    "session.idle": handleSessionIdle,
-    "experimental.session.compacting": handleSessionCompacting,
-  };
-}
-
-const adapter = createAdapter();
-
-export default adapter;
+export default {
+  id: "aidlc-kilo",
+  server,
+};
