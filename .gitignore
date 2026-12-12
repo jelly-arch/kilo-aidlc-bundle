@@ -1,0 +1,4 @@
+# Bundle itself is meant to be cloned as an independent project
+node_modules/
+.tmp/
+*.log

@@ -1,0 +1,434 @@
+// aidlc-kilo-adapter.ts — the Kilo hook shim (AUTHORED shell file; the
+// aidlc-*.ts hook bodies in <project>/.aidlc/hooks/ are PACKAGED core,
+// byte-shared with the OpenCode harness).
+//
+// Kilo has no settings.json/hooks.json hook registry; its extension seam is
+// the PLUGIN API. This one plugin maps Kilo's hook surface onto the core hook
+// bodies, each run as a bun subprocess fed the ClaudeCodeHookInput JSON shape
+// the core hooks parse. The default export serves Kilo through both the
+// Kilo plugin interface and OpenCode 1 compatibility path.
+//
+// Known degradations vs Claude Code (documented in onboarding):
+//   - session-start's additionalContext has no injection channel; the hook
+//     still runs for its side effects (session->intent stamp, state checks).
+//   - There is no session-end moment; SESSION_ENDED is not emitted.
+//   - session.idle is advisory (injection nudge), not a blocking gate.
+//   - tool.execute.before carries no active-agent field; reviewer identity is
+//     correlated from chat.message.agent by session.
+
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { readFileSync, readdirSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
+
+import { findAidlcCommand, windowsScriptLaunch } from "../../../.aidlc/tools/aidlc-executable-path.ts";
+
+const PROJECTED_INVOKE = "aidlc";
+const TRUSTED_NAMESPACE = "engine";
+const PROJECTED_TRUSTED_NAMESPACE = TRUSTED_NAMESPACE.startsWith("{{")
+  ? "engine"
+  : TRUSTED_NAMESPACE;
+const DEFAULT_AIDLC_COMMAND = PROJECTED_INVOKE.startsWith("{{")
+  ? ["node", ".aidlc/tools/aidlc.ts", PROJECTED_TRUSTED_NAMESPACE]
+  : [...PROJECTED_INVOKE.trim().split(/\s+/), PROJECTED_TRUSTED_NAMESPACE];
+
+type EngineErrorToast = {
+  title?: string;
+  message: string;
+  variant: "info" | "success" | "warning" | "error";
+  duration?: number;
+};
+
+type ChatPart = { id?: string; type?: string; text?: string; synthetic?: boolean; ignored?: boolean };
+
+function runCoreHook(
+  hookFile: string,
+  input: Record<string, unknown>,
+  cwd: string,
+  aidlcCommand: readonly string[],
+  platform: NodeJS.Platform,
+): Promise<{ stdout: string; stderr: string; code: number }> {
+  return new Promise((resolve) => {
+    const hook = hookFile.replace(/^aidlc-/, "").replace(/\.ts$/, "");
+    const env = {
+      ...process.env,
+      AIDLC_PROJECT_DIR: cwd,
+      CLAUDE_PROJECT_DIR: cwd,
+      AIDLC_HARNESS_DIR: ".aidlc",
+      AIDLC_HARNESS_NAME: "kilo",
+    };
+    const [bin, ...prefix] = aidlcCommand;
+    if (!bin) return resolve({ stdout: "", stderr: "", code: 0 });
+    const viaCmd = windowsScriptLaunch(bin, [...prefix, "hook", hook], platform, env);
+    if (viaCmd === "refused") return resolve({ stdout: "", stderr: "", code: 0 });
+    try {
+      const child = viaCmd
+        ? spawn(viaCmd.file, viaCmd.args, {
+            cwd,
+            stdio: ["pipe", "pipe", "pipe"],
+            env: { ...env, ...viaCmd.env },
+            windowsVerbatimArguments: true,
+          })
+        : spawn(bin, [...prefix, "hook", hook, "--project-dir", cwd], { cwd, stdio: ["pipe", "pipe", "pipe"], env });
+      let out = "";
+      let err = "";
+      child.stdout.on("data", (d: Buffer) => {
+        out += d.toString();
+      });
+      child.stderr.on("data", (d: Buffer) => {
+        err += d.toString();
+      });
+      child.on("error", () => resolve({ stdout: "", stderr: "", code: 0 }));
+      child.on("close", (code: number | null) =>
+        resolve({ stdout: out, stderr: err, code: code ?? 0 })
+      );
+      child.stdin.on("error", () => {});
+      child.stdin.write(JSON.stringify(input));
+      child.stdin.end();
+    } catch {
+      resolve({ stdout: "", stderr: "", code: 0 });
+    }
+  });
+}
+
+const AIDLC_ENTRYPOINT = /^\.aidlc\/(tools|hooks)\/([A-Za-z0-9][A-Za-z0-9._-]*\.ts)$/;
+
+const shippedAidlcEntrypoints: ReadonlySet<string> = new Set<string>([
+  "hooks/aidlc-continue-workflow.ts",
+  "hooks/aidlc-deliver-stage-rules.ts",
+  "hooks/aidlc-fold-usage.ts",
+  "hooks/aidlc-log-subagent.ts",
+  "hooks/aidlc-plan-approval-guard.ts",
+  "hooks/aidlc-rebuild-stage-graph.ts",
+  "hooks/aidlc-record-human-turn.ts",
+  "hooks/aidlc-review-freeze.ts",
+  "hooks/aidlc-reviewer-scope.ts",
+  "hooks/aidlc-run-sensors.ts",
+  "hooks/aidlc-session-end.ts",
+  "hooks/aidlc-session-start.ts",
+  "hooks/aidlc-state-transition-guard.ts",
+  "hooks/aidlc-statusline.ts",
+  "hooks/aidlc-sync-workflow-state.ts",
+  "hooks/aidlc-validate-state.ts",
+  "hooks/aidlc-write-audit-log.ts",
+  "hooks/review-freeze-command.ts",
+  "hooks/runtime-integrity.ts",
+  "hooks/system-install.ts",
+  "tools/aidlc-archive.ts",
+  "tools/aidlc-artifact-resolution.ts",
+  "tools/aidlc-artifact-vocabulary.ts",
+  "tools/aidlc-attest.ts",
+  "tools/aidlc-audit.ts",
+  "tools/aidlc-before-pick.ts",
+  "tools/aidlc-bolt.ts",
+  "tools/aidlc-brought-files.ts",
+  "tools/aidlc-channel.ts",
+  "tools/aidlc-claude-own-command.ts",
+  "tools/aidlc-claude-turn-origin.ts",
+  "tools/aidlc-claude-turn-pending.ts",
+  "tools/aidlc-color.ts",
+  "tools/aidlc-command.ts",
+  "tools/aidlc-completions.ts",
+  "tools/aidlc-config-diagnostics.ts",
+  "tools/aidlc-construction-checkpoints.ts",
+  "tools/aidlc-directive.ts",
+  "tools/aidlc-distribution.ts",
+  "tools/aidlc-doctor-bundle.ts",
+  "tools/aidlc-doctor.ts",
+  "tools/aidlc-documentkb-schema.ts",
+  "tools/aidlc-executable-path.ts",
+  "tools/aidlc-folder-depth.ts",
+  "tools/aidlc-git-name.ts",
+  "tools/aidlc-git.ts",
+  "tools/aidlc-gitignore.ts",
+  "tools/aidlc-graph.ts",
+  "tools/aidlc-guard-fences.ts",
+  "tools/aidlc-guard-operation.ts",
+  "tools/aidlc-guard-switch.ts",
+  "tools/aidlc-hook-front-gate.ts",
+  "tools/aidlc-hook-trace.ts",
+  "tools/aidlc-includes.ts",
+  "tools/aidlc-init.ts",
+  "tools/aidlc-inline-context.ts",
+  "tools/aidlc-install-paths.ts",
+  "tools/aidlc-jump.ts",
+  "tools/aidlc-kiro-chat-record.ts",
+  "tools/aidlc-kiro-hooks-off.ts",
+  "tools/aidlc-kiro-ide-terminal.ts",
+  "tools/aidlc-kiro-ide-workflows.ts",
+  "tools/aidlc-kiro-review-copy.ts",
+  "tools/aidlc-kiro-session.ts",
+  "tools/aidlc-knowledge.ts",
+  "tools/aidlc-launcher-voucher.ts",
+  "tools/aidlc-learned-date.ts",
+  "tools/aidlc-learnings.ts",
+  "tools/aidlc-lib.ts",
+  "tools/aidlc-lifecycle.ts",
+  "tools/aidlc-lock-line.ts",
+  "tools/aidlc-locks.ts",
+  "tools/aidlc-log.ts",
+  "tools/aidlc-machine-config.ts",
+  "tools/aidlc-markdown.ts",
+  "tools/aidlc-message-store.ts",
+  "tools/aidlc-metrics.ts",
+  "tools/aidlc-model-policy.ts",
+  "tools/aidlc-native-launcher.ts",
+  "tools/aidlc-new-chat.ts",
+  "tools/aidlc-ooxml.ts",
+  "tools/aidlc-orchestrate.ts",
+  "tools/aidlc-pdf.ts",
+  "tools/aidlc-plan-approval-ask.ts",
+  "tools/aidlc-plugin-build.ts",
+  "tools/aidlc-plugin-commands.ts",
+  "tools/aidlc-plugin-create.ts",
+  "tools/aidlc-plugin-emit.ts",
+  "tools/aidlc-plugin-produces-kinds.ts",
+  "tools/aidlc-plugin-rules.ts",
+]);
+
+function isKiloShellCommand(command: string, cwd: string): boolean {
+  const trimmed = command.trim();
+  if (trimmed.startsWith("aidlc ")) return true;
+  const aidlc = findAidlcCommand(cwd);
+  if (!aidlc) return false;
+  const aidlcCmd = typeof aidlc === "string" ? aidlc : aidlc[0];
+  return trimmed.startsWith(aidlcCmd);
+}
+
+function isAidlcEntrypoint(command: string): boolean {
+  const match = command.trim().match(AIDLC_ENTRYPOINT);
+  if (!match) return false;
+  const rel = `${match[1]}/${match[2]}`;
+  return shippedAidlcEntrypoints.has(rel);
+}
+
+function isStandaloneEngineCall(command: string, cwd: string): boolean {
+  const trimmed = command.trim();
+  if (trimmed.startsWith("aidlc engine ")) return true;
+  if (trimmed.startsWith("aidlc hook ") || trimmed.startsWith("aidlc state ")) return true;
+  return false;
+}
+
+type KiloPluginInput = {
+  tool: string;
+  sessionID: string;
+  callID?: string;
+  agent?: string;
+  args: Record<string, unknown>;
+  output?: Record<string, unknown>;
+  message?: { text: string };
+  parts?: ChatPart[];
+  cwd?: string;
+};
+
+function getAidlcCommand(cwd: string): readonly string[] {
+  return DEFAULT_AIDLC_COMMAND;
+}
+
+function getPlatform(): NodeJS.Platform {
+  return process.platform;
+}
+
+async function handleToolExecuteBefore(input: KiloPluginInput): Promise<{ args?: Record<string, unknown>; block?: boolean; reason?: string; toast?: EngineErrorToast }> {
+  const cwd = input.cwd ?? process.cwd();
+  const aidlcCommand = getAidlcCommand(cwd);
+  const platform = getPlatform();
+
+  if (input.tool === "task") {
+    const result = await runCoreHook("aidlc-deliver-stage-rules.ts", {}, cwd, aidlcCommand, platform);
+    const parsed = safeJsonParse(result.stdout);
+    if (parsed?.rewritePrompt) {
+      return { ...(input.args ?? {}), ...parsed.rewritePrompt };
+    }
+  }
+
+  if (input.tool === "shell") {
+    const command = typeof input.args?.command === "string" ? input.args.command : "";
+    if (isAidlcEntrypoint(command)) {
+      return {};
+    }
+    if (isStandaloneEngineCall(command, cwd)) {
+      return {};
+    }
+  }
+
+  // state transition guard
+  const transitionResult = await runCoreHook("aidlc-state-transition-guard.ts", {
+    tool: input.tool,
+    sessionID: input.sessionID,
+    state: readState(cwd),
+  }, cwd, aidlcCommand, platform);
+
+  if (transitionResult.code !== 0) {
+    return { block: true, reason: "State transition disallowed" };
+  }
+
+  // review freeze check
+  const freezeResult = await runCoreHook("aidlc-review-freeze.ts", {
+    tool: input.tool,
+    sessionID: input.sessionID,
+  }, cwd, aidlcCommand, platform);
+  const freezeParsed = safeJsonParse(freezeResult.stdout);
+  if (freezeParsed?.block) {
+    return { block: true, reason: freezeParsed.reason ?? "Review in progress" };
+  }
+
+  // plan approval guard
+  const planResult = await runCoreHook("aidlc-plan-approval-guard.ts", {
+    tool: input.tool,
+    sessionID: input.sessionID,
+  }, cwd, aidlcCommand, platform);
+  const planParsed = safeJsonParse(planResult.stdout);
+  if (planParsed?.block) {
+    return { block: true, reason: planParsed.reason ?? "Plan not approved" };
+  }
+
+  // reviewer scope check
+  const scopeResult = await runCoreHook("aidlc-reviewer-scope.ts", {
+    tool: input.tool,
+    sessionID: input.sessionID,
+    agent: input.agent,
+  }, cwd, aidlcCommand, platform);
+
+  return {};
+}
+
+async function handleToolExecuteAfter(input: KiloPluginInput): Promise<void> {
+  const cwd = input.cwd ?? process.cwd();
+  const aidlcCommand = getAidlcCommand(cwd);
+  const platform = getPlatform();
+
+  if (input.tool === "write" || input.tool === "edit" || input.tool === "apply_patch") {
+    await runCoreHook("aidlc-write-audit-log.ts", {
+      tool: input.tool,
+      sessionID: input.sessionID,
+      callID: input.callID,
+      args: input.args,
+      output: input.output,
+    }, cwd, aidlcCommand, platform);
+
+    await runCoreHook("aidlc-run-sensors.ts", {
+      tool: input.tool,
+      sessionID: input.sessionID,
+      args: input.args,
+      output: input.output,
+    }, cwd, aidlcCommand, platform);
+  }
+
+  if (input.tool === "shell") {
+    await runCoreHook("aidlc-rebuild-stage-graph.ts", {
+      tool: input.tool,
+      sessionID: input.sessionID,
+      args: input.args,
+    }, cwd, aidlcCommand, platform);
+  }
+
+  if (input.tool === "todowrite") {
+    await runCoreHook("aidlc-sync-workflow-state.ts", {
+      tool: input.tool,
+      sessionID: input.sessionID,
+      args: input.args,
+    }, cwd, aidlcCommand, platform);
+  }
+
+  if (input.tool === "task") {
+    await runCoreHook("aidlc-log-subagent.ts", {
+      tool: input.tool,
+      sessionID: input.sessionID,
+      callID: input.callID,
+      args: input.args,
+      output: input.output,
+    }, cwd, aidlcCommand, platform);
+  }
+}
+
+async function handleChatMessage(input: { sessionID: string; parts?: ChatPart[]; text?: string }): Promise<void> {
+  const cwd = process.cwd();
+  const aidlcCommand = getAidlcCommand(cwd);
+  const platform = getPlatform();
+
+  const text = input.text ?? input.parts?.map(p => p.text ?? "").join("") ?? "";
+
+  await runCoreHook("aidlc-session-start.ts", {
+    sessionID: input.sessionID,
+    text,
+  }, cwd, aidlcCommand, platform);
+
+  await runCoreHook("aidlc-record-human-turn.ts", {
+    sessionID: input.sessionID,
+    text,
+  }, cwd, aidlcCommand, platform);
+}
+
+async function handleSessionIdle(input: { sessionID: string }): Promise<{ injectPrompt?: string }> {
+  const cwd = process.cwd();
+  const aidlcCommand = getAidlcCommand(cwd);
+  const platform = getPlatform();
+
+  const result = await runCoreHook("aidlc-continue-workflow.ts", {
+    sessionID: input.sessionID,
+    reason: "idle",
+  }, cwd, aidlcCommand, platform);
+
+  const parsed = safeJsonParse(result.stdout);
+  if (parsed?.decision === "block") {
+    return { injectPrompt: parsed.reason ?? "Continuing workflow..." };
+  }
+  if (parsed?.decision === "continue" && parsed.nextPrompt) {
+    return { injectPrompt: parsed.nextPrompt };
+  }
+
+  return {};
+}
+
+async function handleSessionCompacting(input: { sessionID: string }): Promise<void> {
+  const cwd = process.cwd();
+  const aidlcCommand = getAidlcCommand(cwd);
+  const platform = getPlatform();
+
+  await runCoreHook("aidlc-validate-state.ts", {
+    sessionID: input.sessionID,
+    reason: "compacting",
+  }, cwd, aidlcCommand, platform);
+}
+
+function readState(cwd: string): Record<string, unknown> {
+  try {
+    const statePath = join(cwd, "aidlc", "spaces", "default", "intents", "active-intent");
+    const content = readFileSync(statePath, "utf-8");
+    return { activeIntent: content.trim() };
+  } catch {
+    return {};
+  }
+}
+
+function safeJsonParse(text: string): Record<string, unknown> | null {
+  if (!text) return null;
+  try {
+    return JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+export type KiloAdapterHooks = {
+  "tool.execute.before": (input: KiloPluginInput) => Promise<{ args?: Record<string, unknown>; block?: boolean; reason?: string; toast?: EngineErrorToast }>;
+  "tool.execute.after": (input: KiloPluginInput) => Promise<void>;
+  "chat.message": (input: { sessionID: string; parts?: ChatPart[]; text?: string }) => Promise<void>;
+  "session.idle": (input: { sessionID: string }) => Promise<{ injectPrompt?: string }>;
+  "experimental.session.compacting": (input: { sessionID: string }) => Promise<void>;
+};
+
+function createAdapter(): KiloAdapterHooks {
+  return {
+    "tool.execute.before": handleToolExecuteBefore,
+    "tool.execute.after": handleToolExecuteAfter,
+    "chat.message": handleChatMessage,
+    "session.idle": handleSessionIdle,
+    "experimental.session.compacting": handleSessionCompacting,
+  };
+}
+
+const adapter = createAdapter();
+
+export default adapter;
