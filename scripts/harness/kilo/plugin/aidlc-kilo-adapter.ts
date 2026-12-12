@@ -18,11 +18,10 @@
 
 import type { Plugin } from "@kilocode/plugin";
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { readFileSync, readdirSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 
-import { findAidlcCommand, windowsScriptLaunch } from "../../../.aidlc/tools/aidlc-executable-path.ts";
+import { findAidlcCommand, windowsScriptLaunch } from "../../.aidlc/tools/aidlc-executable-path.ts";
 
 const PROJECTED_INVOKE = "aidlc";
 const TRUSTED_NAMESPACE = "engine";
@@ -364,12 +363,10 @@ async function handleSessionIdle(input: { sessionID: string }, cwd = process.cwd
   const aidlcCommand = getAidlcCommand(cwd);
   const platform = getPlatform();
 
-  const result = await runCoreHook("aidlc-continue-workflow.ts", {
+  await runCoreHook("aidlc-continue-workflow.ts", {
     sessionID: input.sessionID,
     reason: "idle",
   }, cwd, aidlcCommand, platform);
-
-  const parsed = safeJsonParse(result.stdout);
   // Kilo exposes session.idle as an event, not a prompt-injection hook.
   // The core hook still runs for its side effects; its prompt directive cannot
   // be injected at this lifecycle point and is intentionally not fabricated.
