@@ -235,7 +235,19 @@ async function handleToolExecuteBefore(input: KiloPluginInput): Promise<{ args?:
 
   if (input.tool === "task") {
     const result = await runCoreHook("aidlc-deliver-stage-rules.ts", {}, cwd, aidlcCommand, platform);
+    // Exit 2 is the core hook's explicit refusal. Exit 3 is its documented
+    // preload-fallback advisory; every other non-zero exit is an execution
+    // failure and must not launch the delegated task.
+    if (result.code !== 0 && result.code !== 3) {
+      return {
+        block: true,
+        reason: result.stderr.trim() || "Stage delivery rules failed; delegated task blocked",
+      };
+    }
     const parsed = safeJsonParse(result.stdout);
+    if (result.stdout.trim() && !parsed) {
+      return { block: true, reason: "Stage delivery rules returned invalid JSON; delegated task blocked" };
+    }
     if (parsed?.rewritePrompt) {
       return { ...(input.args ?? {}), ...parsed.rewritePrompt };
     }
