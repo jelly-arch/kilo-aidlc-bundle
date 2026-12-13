@@ -57,9 +57,9 @@ function runCoreHook(
       AIDLC_HARNESS_NAME: "kilo",
     };
     const [bin, ...prefix] = aidlcCommand;
-    if (!bin) return resolve({ stdout: "", stderr: "", code: 0 });
+    if (!bin) return resolve({ stdout: "", stderr: "AI-DLC executable command is empty", code: 127 });
     const viaCmd = windowsScriptLaunch(bin, [...prefix, "hook", hook], platform, env);
-    if (viaCmd === "refused") return resolve({ stdout: "", stderr: "", code: 0 });
+    if (viaCmd === "refused") return resolve({ stdout: "", stderr: "AI-DLC executable could not be safely launched by the Windows command shim", code: 126 });
     try {
       const child = viaCmd
         ? spawn(viaCmd.file, viaCmd.args, {
@@ -77,15 +77,15 @@ function runCoreHook(
       child.stderr.on("data", (d: Buffer) => {
         err += d.toString();
       });
-      child.on("error", () => resolve({ stdout: "", stderr: "", code: 0 }));
+      child.on("error", (error) => resolve({ stdout: out, stderr: `${err}${err ? "\\n" : ""}${error.message}`, code: 127 }));
       child.on("close", (code: number | null) =>
-        resolve({ stdout: out, stderr: err, code: code ?? 0 })
+        resolve({ stdout: out, stderr: err, code: code ?? 1 })
       );
       child.stdin.on("error", () => {});
       child.stdin.write(JSON.stringify(input));
       child.stdin.end();
-    } catch {
-      resolve({ stdout: "", stderr: "", code: 0 });
+    } catch (error) {
+      resolve({ stdout: "", stderr: error instanceof Error ? error.message : String(error), code: 127 });
     }
   });
 }
@@ -259,7 +259,7 @@ async function handleToolExecuteBefore(input: KiloPluginInput): Promise<{ args?:
   }, cwd, aidlcCommand, platform);
 
   if (transitionResult.code !== 0) {
-    return { block: true, reason: "State transition disallowed" };
+    return { block: true, reason: transitionResult.stderr.trim() || "State transition guard failed; operation blocked" };
   }
 
   // review freeze check
@@ -267,6 +267,9 @@ async function handleToolExecuteBefore(input: KiloPluginInput): Promise<{ args?:
     tool: input.tool,
     sessionID: input.sessionID,
   }, cwd, aidlcCommand, platform);
+  if (freezeResult.code !== 0) {
+    return { block: true, reason: freezeResult.stderr.trim() || "Review-freeze guard failed; operation blocked" };
+  }
   const freezeParsed = safeJsonParse(freezeResult.stdout);
   if (freezeParsed?.block) {
     return { block: true, reason: freezeParsed.reason ?? "Review in progress" };
@@ -277,6 +280,9 @@ async function handleToolExecuteBefore(input: KiloPluginInput): Promise<{ args?:
     tool: input.tool,
     sessionID: input.sessionID,
   }, cwd, aidlcCommand, platform);
+  if (planResult.code !== 0) {
+    return { block: true, reason: planResult.stderr.trim() || "Plan-approval guard failed; operation blocked" };
+  }
   const planParsed = safeJsonParse(planResult.stdout);
   if (planParsed?.block) {
     return { block: true, reason: planParsed.reason ?? "Plan not approved" };
@@ -288,6 +294,9 @@ async function handleToolExecuteBefore(input: KiloPluginInput): Promise<{ args?:
     sessionID: input.sessionID,
     agent: input.agent,
   }, cwd, aidlcCommand, platform);
+  if (scopeResult.code !== 0) {
+    return { block: true, reason: scopeResult.stderr.trim() || "Reviewer-scope guard failed; operation blocked" };
+  }
 
   return {};
 }
